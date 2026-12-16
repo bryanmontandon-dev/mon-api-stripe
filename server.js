@@ -289,32 +289,81 @@ const suiviLimiter = rateLimit({
     message: { error: 'Trop de requetes. Veuillez patienter.' }
 });
 
+const SIGNATURE = '\n\nAvec mes salutations les meilleures,\n\n'
+    + 'Bryan Montandon\n'
+    + 'Bormand Horlogerie\n'
+    + 'Villeneuve, canton de Vaud — Suisse\n'
+    + 'contact@bormand.ch · www.bormand.ch';
+
+// Recapitulatif de la piece, pour que le client retrouve ce qu'il a choisi
+// sans avoir a rouvrir sa confirmation de commande.
+function recapPiece(commande) {
+    const c = commande.configuration || {};
+    const l = [];
+    const add = (nom, v) => { if (v) l.push('    ' + nom + ' : ' + v); };
+    if (commande.type === 'bracelet') {
+        add('Matière', c.strapType); add('Coloris', c.strapColor); add('Taille', c.strapWidth || c.strapSize);
+    } else {
+        add('Boîtier', [c.caseStyle, c.caseMaterial, c.caseSize].filter(Boolean).join(', '));
+        add('Cadran', [c.dialColor, c.carColorCode ? 'code ' + c.carColorCode : null].filter(Boolean).join(', '));
+        add('Aiguilles', [c.handStyle, c.handColor].filter(Boolean).join(', '));
+        add('Bracelet', [c.strapType, c.strapColor, c.strapFinish].filter(Boolean).join(', '));
+        add('Mouvement', c.movement);
+    }
+    return l.length ? '\n\n  Votre pièce :\n' + l.join('\n') + '\n' : '';
+}
+
 function messageSuivi(reference, commande, genre) {
-    const prenom = String(commande.clientName || '').trim().split(' ')[0] || 'Bonjour';
-    const piece = commande.type === 'bracelet' ? 'votre bracelet' : 'votre montre';
+    const prenom = String(commande.clientName || '').trim().split(' ')[0];
+    const appel = prenom ? 'Bonjour ' + prenom + ',' : 'Madame, Monsieur,';
+    // Un bracelet est masculin, une montre feminine : sans cet accord on ecrit
+    // « votre bracelet est assemblee », ce qui ruine un courrier soigne.
+    const estBracelet = commande.type === 'bracelet';
+    const piece = estBracelet ? 'votre bracelet' : 'votre montre';
+    const laPiece = estBracelet ? 'Votre bracelet' : 'Votre montre';
+    const pronom = estBracelet ? 'Il' : 'Elle';
+    const e = estBracelet ? '' : 'e';          // accord du participe passe
+    const date = commande.submittedAt
+        ? new Date(commande.submittedAt).toLocaleDateString('fr-CH', { day: 'numeric', month: 'long', year: 'numeric' })
+        : null;
+    const enregistree = date ? ', enregistré' + (estBracelet ? '' : 'e') + ' le ' + date + ',' : '';
+
     if (genre === 'retard') {
         return {
-            objet: prenom + ', un mot sur le delai de votre commande',
-            corps: 'Bonjour ' + prenom + ',\n\n'
-                + 'Je vous ecris au sujet de ' + piece + ' (reference ' + reference + ').\n\n'
-                + 'L\'assemblage prend plus de temps que prevu. Je prefere vous le dire franchement plutot que de '
-                + 'vous laisser sans nouvelles : une piece montee a la main ne se bacle pas, et je ne vous livrerai '
-                + 'rien dont je ne sois pleinement satisfait.\n\n'
-                + 'Votre commande reste prioritaire, et je reviens vers vous des que la date d\'expedition est confirmee.\n\n'
-                + 'Si vous avez une echeance particuliere — un anniversaire, un depart — dites-le-moi : je ferai le necessaire.\n\n'
-                + 'Merci de votre patience,\nBryan\nAtelier Bormand — Villeneuve\ncontact@bormand.ch'
+            objet: 'Votre commande ' + reference + ' — point sur le délai',
+            corps: appel + '\n\n'
+                + 'Je me permets de revenir vers vous au sujet de ' + piece + ' (référence '
+                + reference + ')' + (date ? ', enregistrée le ' + date : '') + '.\n\n'
+                + 'L\'assemblage de votre pièce demande davantage de temps que la durée initialement '
+                + 'annoncée. Je tenais à vous en informer personnellement, plutôt que de vous laisser '
+                + 'sans nouvelles.\n\n'
+                + 'Chaque pièce Bormand est montée composant par composant dans notre atelier de '
+                + 'Villeneuve. Lorsqu\'un élément ne répond pas à nos exigences, nous préférons le '
+                + 'remplacer et différer la livraison plutôt que de transiger sur la qualité de la '
+                + 'pièce que vous porterez.'
+                + recapPiece(commande) + '\n'
+                + 'Votre commande demeure prioritaire. Je reviendrai vers vous dès que la date '
+                + 'd\'expédition sera confirmée.\n\n'
+                + 'Si vous êtes tenu par une échéance particulière, je vous invite à me le signaler : '
+                + 'nous ferons le nécessaire.\n\n'
+                + 'Je vous remercie de votre confiance et de votre patience.'
+                + SIGNATURE
         };
     }
     return {
-        objet: prenom + ', ' + piece + ' est en cours d\'assemblage',
-        corps: 'Bonjour ' + prenom + ',\n\n'
-            + 'Bonne nouvelle : ' + piece + ' (reference ' + reference + ') est entree en atelier. Elle est montee '
-            + 'composant par composant, a la main, a Villeneuve.\n\n'
-            + 'C\'est l\'etape la plus longue, et la plus importante : chaque piece est ajustee, controlee, puis '
-            + 'remontee. Comptez encore quelques semaines avant l\'expedition.\n\n'
-            + 'Vous pouvez suivre l\'avancement ici : https://www.bormand.ch/suivi-commande/\n\n'
-            + 'Une question d\'ici la ? Repondez simplement a ce message.\n\n'
-            + 'Bien a vous,\nBryan\nAtelier Bormand — Villeneuve\ncontact@bormand.ch'
+        objet: 'Votre commande ' + reference + ' — entrée en atelier',
+        corps: appel + '\n\n'
+            + laPiece + ' (référence ' + reference + ')' + enregistree
+            + ' vient d\'entrer en atelier.\n\n'
+            + pronom + ' est désormais assemblé' + e + ' composant par composant, à la main, dans notre '
+            + 'atelier de Villeneuve. Cette étape est la plus longue du processus : chaque élément est '
+            + 'ajusté, contrôlé, puis monté définitivement. Elle conditionne la qualité de la pièce que '
+            + 'vous recevrez.'
+            + recapPiece(commande) + '\n'
+            + 'Vous pouvez consulter l\'avancement de votre commande à tout moment :\n'
+            + '    www.bormand.ch/suivi-commande — référence ' + reference + '\n\n'
+            + 'Je reste à votre entière disposition pour toute question.'
+            + SIGNATURE
     };
 }
 
