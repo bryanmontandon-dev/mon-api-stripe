@@ -24,19 +24,54 @@ app.set('trust proxy', 1);
 // Sur Render : variable d'environnement FIREBASE_SERVICE_ACCOUNT = le JSON complet
 // du compte de service (Console Firebase > Parametres > Comptes de service).
 let db = null;
-try {
-    if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-        admin.initializeApp({
-            credential: admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT))
-        });
-        db = admin.firestore();
-        console.log('Firebase Admin initialise.');
-    } else {
-        console.error('ATTENTION : FIREBASE_SERVICE_ACCOUNT absent — le paiement est desactive.');
+(function initFirebase() {
+    const brut = process.env.FIREBASE_SERVICE_ACCOUNT;
+    if (!brut) {
+        console.error('FIREBASE : variable FIREBASE_SERVICE_ACCOUNT absente — paiement desactive.');
+        return;
     }
-} catch (e) {
-    console.error('Firebase Admin : initialisation impossible —', e.message);
-}
+    // Le JSON du compte de service contient des \n dans private_key. Colle tel
+    // quel dans un panneau web, il ressort souvent casse. On accepte donc les
+    // deux formes : JSON brut, ou le meme JSON encode en base64 (plus sur).
+    let compte = null;
+    try {
+        compte = JSON.parse(brut);
+    } catch (e1) {
+        try {
+            compte = JSON.parse(Buffer.from(brut.replace(/\s/g, ''), 'base64').toString('utf8'));
+            console.log('FIREBASE : identifiants lus depuis du base64.');
+        } catch (e2) {
+            console.error('FIREBASE : la variable n\'est ni du JSON valide ni du base64 valide.');
+            console.error('           debut recu : ' + brut.substring(0, 24).replace(/\n/g, '\\n'));
+            return;
+        }
+    }
+    if (!compte || !compte.private_key || !compte.client_email) {
+        console.error('FIREBASE : JSON lu, mais private_key ou client_email manque.');
+        return;
+    }
+    // Retours a la ligne echappes en \\n par le panneau : on les retablit.
+    if (compte.private_key.indexOf('\\n') !== -1) {
+        compte.private_key = compte.private_key.replace(/\\n/g, '\n');
+        console.log('FIREBASE : retours a la ligne de private_key retablis.');
+    }
+    try {
+        admin.initializeApp({ credential: admin.credential.cert(compte) });
+        db = admin.firestore();
+        console.log('Firebase Admin initialise — projet ' + compte.project_id);
+    } catch (e) {
+        console.error('FIREBASE : initialisation refusee —', e.message);
+    }
+})();
+
+// Diagnostic : repond sans rien exposer de sensible.
+app.get('/sante', (req, res) => res.json({
+    firestore: db ? 'connecte' : 'NON CONNECTE',
+    webhook: process.env.STRIPE_WEBHOOK_SECRET ? 'configure' : 'NON CONFIGURE',
+    stripe: process.env.STRIPE_SECRET_KEY
+        ? (process.env.STRIPE_SECRET_KEY.startsWith('sk_test') ? 'mode TEST' : 'mode LIVE')
+        : 'NON CONFIGURE'
+}));
 
 const APP_ID = 'montandon-watches-prod';
 const commandeRef = (reference) =>
