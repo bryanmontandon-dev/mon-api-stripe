@@ -68,10 +68,75 @@ let db = null;
 app.get('/sante', (req, res) => res.json({
     firestore: db ? 'connecte' : 'NON CONNECTE',
     webhook: process.env.STRIPE_WEBHOOK_SECRET ? 'configure' : 'NON CONFIGURE',
+    notifications: EMAILJS_PRIVATE ? 'configurees' : 'NON CONFIGUREES',
     stripe: process.env.STRIPE_SECRET_KEY
         ? (process.env.STRIPE_SECRET_KEY.startsWith('sk_test') ? 'mode TEST' : 'mode LIVE')
         : 'NON CONFIGURE'
 }));
+
+// --- Notification de vente vers contact@bormand.ch ---------------------
+// Envoyee depuis le webhook : c'est le seul point qui voit l'encaissement
+// reel. Depuis la page de succes, l'e-mail serait perdu des que le client
+// ferme son onglet.
+const EMAILJS_SERVICE = 'service_bormand';
+const EMAILJS_TEMPLATE = 'template_confirmation';
+const EMAILJS_PUBLIC = 'vcDgP7V2SysYhCXac';
+const EMAILJS_PRIVATE = process.env.EMAILJS_PRIVATE_KEY;   // a definir sur Render
+
+function ficheCommande(reference, commande, montantCentimes) {
+    const c = commande.configuration || {};
+    const L = (l, v) => v ? '  ' + (l + ' ').padEnd(18, '.') + ' ' + v + '\n' : '';
+    let t = 'VENTE CONFIRMEE — ' + reference + '\n';
+    t += (commande.clientName || '') + '  ·  ' + (commande.clientEmail || '') + '\n';
+    t += Math.round(montantCentimes / 100) + ' CHF encaisses\n';
+    t += '='.repeat(52) + '\n\n';
+    if (commande.type === 'bracelet') {
+        t += 'BRACELET SEUL\n' + L('Matiere', c.strapType) + L('Couleur', c.strapColor) + L('Taille', c.strapWidth || c.strapSize);
+    } else {
+        t += 'BOITIER\n' + L('Style', c.caseStyle) + L('Matiere', c.caseMaterial) + L('Taille', c.caseSize) + '\n';
+        t += 'CADRAN\n' + L('Style', c.dialStyle || c.activeDialTab) + L('Couleur', c.dialColor) + L('Code couleur', c.carColorCode) + '\n';
+        t += 'AIGUILLES\n' + L('Style', c.handStyle) + L('Couleur', c.handColor) + L('Trotteuse', c.secondHand) + L('Coul. trotteuse', c.secondHandColor) + '\n';
+        t += 'BRACELET\n' + L('Type', c.strapType) + L('Couleur', c.strapColor) + L('Finition', c.strapFinish) + L('Largeur', c.strapWidth) + '\n';
+        t += 'MOUVEMENT & ROTOR\n' + L('Calibre', c.movement) + L('Rotor', c.rotorStyle) + L('Coul. rotor', c.rotorColor);
+    }
+    if (commande.clientAddress) {
+        t += '\n' + '='.repeat(52) + '\nLIVRAISON\n  ' + (commande.clientName || '') + '\n  ' + commande.clientAddress
+           + '\n  ' + (commande.clientNpa || '') + ' ' + (commande.clientCity || '') + '\n  ' + (commande.clientCountry || '');
+    }
+    return t;
+}
+
+async function notifierVente(reference, commande, montantCentimes) {
+    if (!EMAILJS_PRIVATE) {
+        console.error('VENTE ' + reference + ' : EMAILJS_PRIVATE_KEY absente, notification non envoyee.');
+        return;
+    }
+    try {
+        const r = await fetch('https://api.emailjs.com/api/v1.0/email/send', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                service_id: EMAILJS_SERVICE,
+                template_id: EMAILJS_TEMPLATE,
+                user_id: EMAILJS_PUBLIC,
+                accessToken: EMAILJS_PRIVATE,
+                template_params: {
+                    to_email: 'contact@bormand.ch',
+                    to_name: 'VENTE ' + Math.round(montantCentimes / 100) + ' CHF — ' + reference,
+                    order_ref: (commande.clientName || '') + ' — ' + (commande.clientEmail || ''),
+                    order_amount: ficheCommande(reference, commande, montantCentimes),
+                    reply_to: commande.clientEmail || 'contact@bormand.ch'
+                }
+            })
+        });
+        if (r.ok) console.log('VENTE ' + reference + ' : notification envoyee a contact@bormand.ch');
+        else console.error('VENTE ' + reference + ' : EmailJS a repondu ' + r.status + ' ' + (await r.text()).slice(0, 120));
+    } catch (e) {
+        // Une notification perdue ne doit jamais faire echouer le webhook :
+        // la vente est deja encaissee et enregistree.
+        console.error('VENTE ' + reference + ' : notification impossible —', e.message);
+    }
+}
 
 const APP_ID = 'montandon-watches-prod';
 const commandeRef = (reference) =>
@@ -132,6 +197,7 @@ app.post('/webhook-stripe', express.raw({ type: 'application/json' }), async (re
                 statusHistory: historique
             });
             console.log('Commande payee et confirmee :', reference);
+            await notifierVente(reference, commande, paye);
         } catch (e) {
             console.error('Webhook : echec du traitement —', e.message);
             return res.status(500).send('Erreur interne.');
