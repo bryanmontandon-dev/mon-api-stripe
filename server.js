@@ -1,99 +1,188 @@
+// ═══════════════════════════════════════════════════════════════════════
+//  Bormand Horlogerie — backend de paiement
+//
+//  Regle d'or : le client ne decide JAMAIS d'un montant ni d'un statut.
+//  Le prix facture est lu dans Firestore, et seul le webhook Stripe signe
+//  peut faire passer une commande en « payee ».
+// ═══════════════════════════════════════════════════════════════════════
+
 const express = require('express');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
+const admin = require('firebase-admin');
 
 const app = express();
 
-// --- CORS : origines autorisees ---
-app.use(cors({
-    origin: ['https://www.bormand.ch', 'https://bormand.ch']
-}));
+// Render place l'application derriere un repartiteur de charge. Sans cette
+// ligne, req.ip vaut l'adresse du proxy pour TOUT LE MONDE : les limiteurs
+// comptent alors dans un seul compartiment commun et 11 requetes suffisent
+// a bloquer le paiement pour l'ensemble des visiteurs.
+app.set('trust proxy', 1);
 
-app.use(express.json());
+// --- Firebase Admin : contourne les regles Firestore, donc reserve au serveur ---
+// Sur Render : variable d'environnement FIREBASE_SERVICE_ACCOUNT = le JSON complet
+// du compte de service (Console Firebase > Parametres > Comptes de service).
+let db = null;
+try {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+        admin.initializeApp({
+            credential: admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT))
+        });
+        db = admin.firestore();
+        console.log('Firebase Admin initialise.');
+    } else {
+        console.error('ATTENTION : FIREBASE_SERVICE_ACCOUNT absent — le paiement est desactive.');
+    }
+} catch (e) {
+    console.error('Firebase Admin : initialisation impossible —', e.message);
+}
 
-// --- Rate limiting : max 10 requetes/min par IP ---
+const APP_ID = 'montandon-watches-prod';
+const commandeRef = (reference) =>
+    db.collection('artifacts').doc(APP_ID).collection('public').doc('data')
+      .collection('quote_requests').doc(reference);
+
+// ── WEBHOOK STRIPE ─────────────────────────────────────────────────────
+// Monte AVANT express.json() : la verification de signature exige le corps
+// brut, non analyse. C'est le seul endroit qui marque une commande payee.
+app.post('/webhook-stripe', express.raw({ type: 'application/json' }), async (req, res) => {
+    const secret = process.env.STRIPE_WEBHOOK_SECRET;
+    if (!secret || !db) return res.status(500).send('Webhook non configure.');
+
+    let event;
+    try {
+        event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], secret);
+    } catch (err) {
+        // Signature absente ou invalide : la requete ne vient pas de Stripe.
+        console.error('Webhook : signature refusee —', err.message);
+        return res.status(400).send('Signature invalide.');
+    }
+
+    if (event.type === 'checkout.session.completed') {
+        const session = event.data.object;
+        const reference = session.client_reference_id;
+        try {
+            const ref = commandeRef(reference);
+            const snap = await ref.get();
+            if (!snap.exists) {
+                console.error('Webhook : commande introuvable —', reference);
+                return res.json({ received: true });
+            }
+            const commande = snap.data();
+            const attendu = Math.round(Number(commande.priceBreakdown?.total ?? commande.totalPrice ?? 0) * 100);
+            const paye = session.amount_total;
+
+            // Le montant encaisse doit correspondre a la commande enregistree.
+            if (attendu > 0 && Math.abs(attendu - paye) > 1) {
+                console.error('Webhook : ECART DE MONTANT sur', reference, '— attendu', attendu, 'encaisse', paye);
+                await ref.update({
+                    paymentStatus: 'amount_mismatch',
+                    paiementEcart: { attendu, paye, le: new Date().toISOString() }
+                });
+                return res.json({ received: true });
+            }
+
+            if (commande.paymentStatus === 'paid') return res.json({ received: true }); // deja traite
+
+            const historique = Array.isArray(commande.statusHistory) ? commande.statusHistory.slice() : [];
+            historique.push({ status: 'fabrication', label: 'Fabrication en cours', timestamp: new Date().toISOString() });
+            await ref.update({
+                status: 'fabrication',
+                paymentStatus: 'paid',
+                paidAt: new Date().toISOString(),
+                statusUpdatedAt: new Date().toISOString(),
+                stripeSessionId: session.id,
+                montantEncaisse: paye,
+                statusHistory: historique
+            });
+            console.log('Commande payee et confirmee :', reference);
+        } catch (e) {
+            console.error('Webhook : echec du traitement —', e.message);
+            return res.status(500).send('Erreur interne.');
+        }
+    }
+    res.json({ received: true });
+});
+
+// ── Le reste de l'API ──────────────────────────────────────────────────
+app.use(cors({ origin: ['https://www.bormand.ch', 'https://bormand.ch'] }));
+app.use(express.json({ limit: '32kb' }));
+
 const paymentLimiter = rateLimit({
-    windowMs: 60 * 1000,
-    max: 10,
+    windowMs: 60 * 1000, max: 10,
     message: { error: 'Trop de requetes. Veuillez patienter.' }
 });
 
-// --- Montant minimum (en centimes CHF) ---
-const MIN_AMOUNT = 1000; // 10 CHF minimum
-const MAX_AMOUNT = 10000000; // 100'000 CHF maximum
+const MIN_AMOUNT = 1000;        // 10 CHF
+const MAX_AMOUNT = 10000000;    // 100 000 CHF
 
 app.post('/creer-session-paiement', paymentLimiter, async (req, res) => {
     try {
-        const { amount, reference, email, name } = req.body;
+        if (!db) return res.status(503).json({ error: 'Service de paiement indisponible.' });
 
-        // --- Validation des entrees ---
-        if (!Number.isInteger(amount) || amount < MIN_AMOUNT || amount > MAX_AMOUNT) {
-            return res.status(400).json({ error: 'Montant invalide.' });
-        }
-        if (!reference || typeof reference !== 'string' || reference.length > 100) {
+        // Le client n'envoie QUE la reference. Le montant vient de la base,
+        // jamais de la requete : c'est ce qui empeche de payer 10 CHF une
+        // montre a 18 000.
+        const { reference } = req.body;
+        if (!reference || typeof reference !== 'string' || !/^[A-Za-z0-9-]{6,60}$/.test(reference)) {
             return res.status(400).json({ error: 'Reference invalide.' });
         }
-        if (email && (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
-            return res.status(400).json({ error: 'Email invalide.' });
-        }
-        if (name && (typeof name !== 'string' || name.length > 200)) {
-            return res.status(400).json({ error: 'Nom invalide.' });
+
+        const snap = await commandeRef(reference).get();
+        if (!snap.exists) return res.status(404).json({ error: 'Commande introuvable.' });
+        const commande = snap.data();
+
+        if (commande.paymentStatus === 'paid') {
+            return res.status(409).json({ error: 'Cette commande est deja payee.' });
         }
 
-        const sanitizedRef = reference.replace(/[<>"'&\\]/g, '').substring(0, 100);
-        const sanitizedName = name ? name.replace(/[<>"'&\\]/g, '').substring(0, 200) : '';
+        const amount = Math.round(Number(commande.priceBreakdown?.total ?? commande.totalPrice ?? 0) * 100);
+        if (!Number.isInteger(amount) || amount < MIN_AMOUNT || amount > MAX_AMOUNT) {
+            console.error('Montant hors bornes pour', reference, ':', amount);
+            return res.status(400).json({ error: 'Montant de commande invalide.' });
+        }
+
+        const email = typeof commande.clientEmail === 'string' ? commande.clientEmail : '';
+        const nom = typeof commande.clientName === 'string' ? commande.clientName.substring(0, 200) : '';
+        const refPropre = reference.substring(0, 60);
 
         const session = await stripe.checkout.sessions.create({
             payment_method_types: ['card'],
-            customer_email: email || undefined,
-            client_reference_id: sanitizedRef,
-
-            payment_intent_data: {
-                metadata: {
-                    'Reference_Devis': sanitizedRef,
-                    'Client': sanitizedName
-                }
-            },
-            metadata: {
-                'Reference_Devis': sanitizedRef,
-                'Client': sanitizedName
-            },
-
+            customer_email: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : undefined,
+            client_reference_id: refPropre,
+            payment_intent_data: { metadata: { Reference_Devis: refPropre, Client: nom } },
+            metadata: { Reference_Devis: refPropre, Client: nom },
             line_items: [{
                 price_data: {
                     currency: 'chf',
                     unit_amount: amount,
-                    product_data: {
-                        name: 'Votre Devis Sur-Mesure Bormand',
-                        description: 'Ref : ' + sanitizedRef,
-                    },
+                    product_data: { name: 'Votre creation Bormand', description: 'Ref : ' + refPropre }
                 },
-                quantity: 1,
+                quantity: 1
             }],
             mode: 'payment',
-            // PII retire de l'URL — email/nom passes via sessionStorage cote client
-            success_url: 'https://www.bormand.ch/succes.html?ref=' + encodeURIComponent(sanitizedRef) + '&amount=' + amount,
-            cancel_url: 'https://www.bormand.ch/annulation.html?ref=' + encodeURIComponent(sanitizedRef),
+            // Plus de montant dans l'URL : il etait repris tel quel par les
+            // conversions analytics, donc falsifiable avec la requete.
+            success_url: 'https://www.bormand.ch/succes.html?ref=' + encodeURIComponent(refPropre),
+            cancel_url: 'https://www.bormand.ch/annulation.html?ref=' + encodeURIComponent(refPropre)
         });
 
         res.json({ url: session.url });
-
     } catch (error) {
-        // Ne pas exposer les details internes au client
         console.error('Erreur Stripe:', error.message);
         res.status(500).json({ error: 'Erreur lors de la creation de la session de paiement.' });
     }
 });
 
-// --- VERIFICATION RECAPTCHA ENTERPRISE (score anti-robot, connexion/inscription client) ---
-const RECAPTCHA_PROJECT_ID = 'watches-2e49f'; // meme projet que Firebase
+// ── reCAPTCHA Enterprise ───────────────────────────────────────────────
+const RECAPTCHA_PROJECT_ID = 'watches-2e49f';
 const RECAPTCHA_SITE_KEY = '6Lc6mDAtAAAAAD2DJ-m2O_zH-MjTQcdzQsQoF0Ma';
-const RECAPTCHA_API_KEY = process.env.RECAPTCHA_API_KEY; // a definir sur Render
+const RECAPTCHA_API_KEY = process.env.RECAPTCHA_API_KEY;
+const SCORE_MINIMUM = 0.3;   // en dessous, Google juge la session tres probablement automatisee
 
 const recaptchaLimiter = rateLimit({
-    windowMs: 60 * 1000,
-    max: 20,
+    windowMs: 60 * 1000, max: 20,
     message: { error: 'Trop de requetes. Veuillez patienter.' }
 });
 
@@ -104,8 +193,10 @@ app.post('/verifier-recaptcha', recaptchaLimiter, async (req, res) => {
             return res.status(400).json({ valid: false, error: 'Token manquant.' });
         }
         if (!RECAPTCHA_API_KEY) {
-            // Cle pas encore configuree sur Render : on ne bloque pas un vrai client
-            return res.json({ valid: true, score: null, note: 'recaptcha non configure' });
+            // Sans cle, on ne peut rien affirmer. On laisse passer pour ne pas
+            // bloquer de vrais clients, mais on le dit clairement dans les logs.
+            console.error('reCAPTCHA : RECAPTCHA_API_KEY absente — aucune verification possible.');
+            return res.json({ valid: true, score: null, note: 'non configure' });
         }
 
         const response = await fetch(
@@ -113,32 +204,30 @@ app.post('/verifier-recaptcha', recaptchaLimiter, async (req, res) => {
             {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    event: { token, siteKey: RECAPTCHA_SITE_KEY, expectedAction: action || undefined }
-                })
+                body: JSON.stringify({ event: { token, siteKey: RECAPTCHA_SITE_KEY, expectedAction: action || undefined } })
             }
         );
         const data = await response.json();
 
-        // Mode "surveillance" temporaire : tant que l'integration n'est pas confirmee fiable,
-        // on ne bloque JAMAIS un client sur une reponse anormale de Google (cle mal configuree,
-        // erreur API, etc.) - on logue tout pour analyse, sans jamais empecher une vraie connexion.
         if (!data.tokenProperties) {
-            console.error('reCAPTCHA - reponse Google inattendue (pas de tokenProperties):', JSON.stringify(data));
-            return res.json({ valid: true, score: null, note: 'reponse google inattendue - voir logs' });
+            console.error('reCAPTCHA : reponse Google inattendue (statut ' + response.status + ')');
+            return res.json({ valid: true, score: null, note: 'reponse inattendue' });
         }
+        // Un jeton invalide est un refus. L'ancienne version renvoyait « valide »
+        // ici, ce qui rendait toute la protection anti-robot decorative.
         if (!data.tokenProperties.valid) {
-            console.warn('reCAPTCHA - token invalide:', data.tokenProperties.invalidReason, '| action recue:', action);
-            return res.json({ valid: true, score: null, note: 'token invalide (' + data.tokenProperties.invalidReason + ') - voir logs' });
+            console.warn('reCAPTCHA : jeton invalide —', data.tokenProperties.invalidReason);
+            return res.json({ valid: false, score: null, reason: 'jeton_invalide' });
         }
-
-        console.log('reCAPTCHA - score:', data.riskAnalysis ? data.riskAnalysis.score : 'aucun', '| action:', action);
-
-        res.json({ valid: true, score: data.riskAnalysis ? data.riskAnalysis.score : null });
+        const score = data.riskAnalysis ? data.riskAnalysis.score : null;
+        if (typeof score === 'number' && score < SCORE_MINIMUM) {
+            console.warn('reCAPTCHA : score trop bas —', score, '| action:', action);
+            return res.json({ valid: false, score, reason: 'score_insuffisant' });
+        }
+        res.json({ valid: true, score });
     } catch (error) {
         console.error('Erreur reCAPTCHA:', error.message);
-        // Fail-open : une erreur reseau ne doit jamais bloquer un vrai client
-        res.json({ valid: true, score: null, note: 'erreur verification' });
+        res.json({ valid: true, score: null, note: 'erreur reseau' });
     }
 });
 
