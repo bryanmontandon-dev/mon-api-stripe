@@ -289,80 +289,42 @@ const suiviLimiter = rateLimit({
     message: { error: 'Trop de requetes. Veuillez patienter.' }
 });
 
-const SIGNATURE = '\n\nAvec mes salutations les meilleures,\n\n'
-    + 'Bryan Montandon\n'
-    + 'Bormand Horlogerie\n'
-    + 'Villeneuve, canton de Vaud — Suisse\n'
-    + 'contact@bormand.ch · www.bormand.ch';
-
-// Recapitulatif de la piece, pour que le client retrouve ce qu'il a choisi
-// sans avoir a rouvrir sa confirmation de commande.
-function recapPiece(commande) {
-    const c = commande.configuration || {};
-    const l = [];
-    const add = (nom, v) => { if (v) l.push('    ' + nom + ' : ' + v); };
-    if (commande.type === 'bracelet') {
-        add('Matière', c.strapType); add('Coloris', c.strapColor); add('Taille', c.strapWidth || c.strapSize);
-    } else {
-        add('Boîtier', [c.caseStyle, c.caseMaterial, c.caseSize].filter(Boolean).join(', '));
-        add('Cadran', [c.dialColor, c.carColorCode ? 'code ' + c.carColorCode : null].filter(Boolean).join(', '));
-        add('Aiguilles', [c.handStyle, c.handColor].filter(Boolean).join(', '));
-        add('Bracelet', [c.strapType, c.strapColor, c.strapFinish].filter(Boolean).join(', '));
-        add('Mouvement', c.movement);
-    }
-    return l.length ? '\n\n  Votre pièce :\n' + l.join('\n') + '\n' : '';
-}
+const SIGNATURE = '\n\nCordialement,\n\n'
+    + 'Bryan\n'
+    + 'Atelier Bormand — Villeneuve\n'
+    + 'contact@bormand.ch';
 
 function messageSuivi(reference, commande, genre) {
     const prenom = String(commande.clientName || '').trim().split(' ')[0];
     const appel = prenom ? 'Bonjour ' + prenom + ',' : 'Madame, Monsieur,';
-    // Un bracelet est masculin, une montre feminine : sans cet accord on ecrit
-    // « votre bracelet est assemblee », ce qui ruine un courrier soigne.
-    const estBracelet = commande.type === 'bracelet';
-    const piece = estBracelet ? 'votre bracelet' : 'votre montre';
-    const laPiece = estBracelet ? 'Votre bracelet' : 'Votre montre';
-    const pronom = estBracelet ? 'Il' : 'Elle';
-    const e = estBracelet ? '' : 'e';          // accord du participe passe
-    const date = commande.submittedAt
-        ? new Date(commande.submittedAt).toLocaleDateString('fr-CH', { day: 'numeric', month: 'long', year: 'numeric' })
-        : null;
-    const enregistree = date ? ', enregistré' + (estBracelet ? '' : 'e') + ' le ' + date + ',' : '';
+    // « votre bracelet » / « votre montre » — seul mot qui varie selon la piece.
+    const piece = commande.type === 'bracelet' ? 'votre bracelet' : 'votre montre';
 
     if (genre === 'retard') {
         return {
             objet: 'Votre commande ' + reference + ' — point sur le délai',
             corps: appel + '\n\n'
-                + 'Je me permets de revenir vers vous au sujet de ' + piece + ' (référence '
-                + reference + ')' + (date ? ', enregistrée le ' + date : '') + '.\n\n'
-                + 'L\'assemblage de votre pièce demande davantage de temps que la durée initialement '
-                + 'annoncée. Je tenais à vous en informer personnellement, plutôt que de vous laisser '
-                + 'sans nouvelles.\n\n'
-                + 'Chaque pièce Bormand est montée composant par composant dans notre atelier de '
-                + 'Villeneuve. Lorsqu\'un élément ne répond pas à nos exigences, nous préférons le '
-                + 'remplacer et différer la livraison plutôt que de transiger sur la qualité de la '
-                + 'pièce que vous porterez.'
-                + recapPiece(commande) + '\n'
-                + 'Votre commande demeure prioritaire. Je reviendrai vers vous dès que la date '
-                + 'd\'expédition sera confirmée.\n\n'
-                + 'Si vous êtes tenu par une échéance particulière, je vous invite à me le signaler : '
-                + 'nous ferons le nécessaire.\n\n'
-                + 'Je vous remercie de votre confiance et de votre patience.'
+                + 'Je me permets de vous écrire au sujet de ' + piece + ' (référence ' + reference + ').\n\n'
+                + 'Le processus d\'assemblage prend actuellement plus de temps qu\'initialement estimé. '
+                + 'Soucieux de vous offrir une transparence totale, je souhaitais vous en aviser '
+                + 'personnellement : chaque pièce étant assemblée à la main, aucune étape ne saurait être '
+                + 'précipitée afin de vous garantir une finition irréprochable.\n\n'
+                + 'Soyez assuré(e) que votre commande fait l\'objet de toute notre attention. Je ne '
+                + 'manquerai pas de vous recontacter dès que sa date d\'expédition sera arrêtée.\n\n'
+                + 'Je vous remercie par avance de votre compréhension et de votre patience.'
                 + SIGNATURE
         };
     }
     return {
         objet: 'Votre commande ' + reference + ' — entrée en atelier',
         corps: appel + '\n\n'
-            + laPiece + ' (référence ' + reference + ')' + enregistree
-            + ' vient d\'entrer en atelier.\n\n'
-            + pronom + ' est désormais assemblé' + e + ' composant par composant, à la main, dans notre '
-            + 'atelier de Villeneuve. Cette étape est la plus longue du processus : chaque élément est '
-            + 'ajusté, contrôlé, puis monté définitivement. Elle conditionne la qualité de la pièce que '
-            + 'vous recevrez.'
-            + recapPiece(commande) + '\n'
-            + 'Vous pouvez consulter l\'avancement de votre commande à tout moment :\n'
-            + '    www.bormand.ch/suivi-commande — référence ' + reference + '\n\n'
-            + 'Je reste à votre entière disposition pour toute question.'
+            + 'Je me permets de vous écrire au sujet de ' + piece + ' (référence ' + reference + ').\n\n'
+            + 'J\'ai le plaisir de vous informer que votre pièce vient d\'entrer en atelier. L\'assemblage '
+            + 'débute à présent : chaque composant est ajusté, contrôlé, puis monté à la main. Il s\'agit de '
+            + 'l\'étape la plus longue du processus, et de celle qui garantit la finition que vous attendez.\n\n'
+            + 'Vous pouvez suivre l\'avancement de votre commande à tout moment sur '
+            + 'www.bormand.ch/suivi-commande, à l\'aide de votre référence.\n\n'
+            + 'Je reste naturellement à votre disposition pour toute question.'
             + SIGNATURE
     };
 }
