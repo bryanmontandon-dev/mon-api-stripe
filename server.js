@@ -276,6 +276,188 @@ app.post('/creer-session-paiement', paymentLimiter, async (req, res) => {
     }
 });
 
+// ── E-MAILS DE SUIVI (depuis l'admin) ──────────────────────────────────
+// Le navigateur n'a plus le droit d'appeler EmailJS directement : la cle
+// privee ne doit jamais s'y trouver. Il demande donc au serveur, qui verifie
+// que c'est bien l'admin, compose le message lui-meme a partir de la commande
+// en base, et envoie. Un jeton vole ne permet donc pas d'envoyer du texte
+// arbitraire : seulement l'un des deux messages prevus.
+const ADMIN_EMAIL = 'bryan.montandon@gmail.com';
+
+const suiviLimiter = rateLimit({
+    windowMs: 60 * 1000, max: 30,
+    message: { error: 'Trop de requetes. Veuillez patienter.' }
+});
+
+function messageSuivi(reference, commande, genre) {
+    const prenom = String(commande.clientName || '').trim().split(' ')[0] || 'Bonjour';
+    const piece = commande.type === 'bracelet' ? 'votre bracelet' : 'votre montre';
+    if (genre === 'retard') {
+        return {
+            objet: prenom + ', un mot sur le delai de votre commande',
+            corps: 'Bonjour ' + prenom + ',\n\n'
+                + 'Je vous ecris au sujet de ' + piece + ' (reference ' + reference + ').\n\n'
+                + 'L\'assemblage prend plus de temps que prevu. Je prefere vous le dire franchement plutot que de '
+                + 'vous laisser sans nouvelles : une piece montee a la main ne se bacle pas, et je ne vous livrerai '
+                + 'rien dont je ne sois pleinement satisfait.\n\n'
+                + 'Votre commande reste prioritaire, et je reviens vers vous des que la date d\'expedition est confirmee.\n\n'
+                + 'Si vous avez une echeance particuliere — un anniversaire, un depart — dites-le-moi : je ferai le necessaire.\n\n'
+                + 'Merci de votre patience,\nBryan\nAtelier Bormand — Villeneuve\ncontact@bormand.ch'
+        };
+    }
+    return {
+        objet: prenom + ', ' + piece + ' est en cours d\'assemblage',
+        corps: 'Bonjour ' + prenom + ',\n\n'
+            + 'Bonne nouvelle : ' + piece + ' (reference ' + reference + ') est entree en atelier. Elle est montee '
+            + 'composant par composant, a la main, a Villeneuve.\n\n'
+            + 'C\'est l\'etape la plus longue, et la plus importante : chaque piece est ajustee, controlee, puis '
+            + 'remontee. Comptez encore quelques semaines avant l\'expedition.\n\n'
+            + 'Vous pouvez suivre l\'avancement ici : https://www.bormand.ch/suivi-commande/\n\n'
+            + 'Une question d\'ici la ? Repondez simplement a ce message.\n\n'
+            + 'Bien a vous,\nBryan\nAtelier Bormand — Villeneuve\ncontact@bormand.ch'
+    };
+}
+
+app.post('/envoyer-suivi', suiviLimiter, async (req, res) => {
+    try {
+        if (!db) return res.status(503).json({ error: 'Service indisponible.' });
+        if (!EMAILJS_PRIVATE) return res.status(503).json({ error: 'EMAILJS_PRIVATE_KEY absente sur le serveur.' });
+
+        // 1. Qui demande ? Le jeton Firebase est signe par Google, non forgeable.
+        const entete = req.headers.authorization || '';
+        if (!entete.startsWith('Bearer ')) return res.status(401).json({ error: 'Authentification requise.' });
+        let jeton;
+        try {
+            jeton = await admin.auth().verifyIdToken(entete.slice(7));
+        } catch (e) {
+            return res.status(401).json({ error: 'Jeton invalide.' });
+        }
+        if (jeton.email !== ADMIN_EMAIL) return res.status(403).json({ error: 'Reserve a l\'administrateur.' });
+
+        // 2. Quoi ? Seulement l'un des deux messages prevus.
+        const { reference, genre } = req.body;
+        if (genre !== 'retard' && genre !== 'fabrication') return res.status(400).json({ error: 'Type de message inconnu.' });
+        if (!reference || typeof reference !== 'string' || !/^[A-Za-z0-9-]{4,60}$/.test(reference)) {
+            return res.status(400).json({ error: 'Reference invalide.' });
+        }
+
+        // 3. Le destinataire vient de la base, jamais de la requete.
+        const snap = await commandeRef(reference).get();
+        if (!snap.exists) return res.status(404).json({ error: 'Commande introuvable.' });
+        const commande = snap.data();
+        const destinataire = commande.clientEmail;
+        if (!destinataire) return res.status(400).json({ error: 'Cette commande n\'a pas d\'adresse e-mail.' });
+
+        const m = messageSuivi(reference, commande, genre);
+        const r = await fetch('https://api.emailjs.com/api/v1.0/email/send', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                service_id: EMAILJS_SERVICE, template_id: EMAILJS_TEMPLATE,
+                user_id: EMAILJS_PUBLIC, accessToken: EMAILJS_PRIVATE,
+                template_params: {
+                    to_email: destinataire, to_name: m.objet,
+                    order_ref: reference, order_amount: m.corps,
+                    reply_to: 'contact@bormand.ch'
+                }
+            })
+        });
+        if (!r.ok) {
+            const detail = (await r.text()).slice(0, 200);
+            console.error('Suivi ' + reference + ' : EmailJS ' + r.status + ' — ' + detail);
+            return res.status(502).json({ error: 'EmailJS a refuse : ' + detail });
+        }
+
+        const histo = Array.isArray(commande.statusHistory) ? commande.statusHistory.slice() : [];
+        histo.push({
+            status: 'email_' + genre,
+            label: genre === 'retard' ? 'Avis de retard envoye' : 'Suivi de fabrication envoye',
+            timestamp: new Date().toISOString()
+        });
+        await commandeRef(reference).update({ statusHistory: histo, dernierSuiviEnvoye: new Date().toISOString() });
+
+        console.log('Suivi ' + genre + ' envoye pour ' + reference + ' a ' + destinataire);
+        res.json({ envoye: true, destinataire });
+    } catch (e) {
+        console.error('Envoi suivi:', e.message);
+        res.status(500).json({ error: 'Erreur interne.' });
+    }
+});
+
+// ── E-MAILS PUBLICS (newsletter, contact) ──────────────────────────────
+// Ces actions viennent de visiteurs anonymes : on ne peut pas exiger de jeton.
+// La protection tient a trois choses — le destinataire n'est JAMAIS libre, le
+// contenu est fige cote serveur, et le debit est limite. Impossible de s'en
+// servir comme relais de spam.
+const publicMailLimiter = rateLimit({
+    windowMs: 60 * 1000, max: 8,
+    message: { error: 'Trop de requetes. Veuillez patienter.' }
+});
+
+const estEmail = (v) => typeof v === 'string' && v.length <= 150 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+
+async function envoyerViaEmailJS(params) {
+    const r = await fetch('https://api.emailjs.com/api/v1.0/email/send', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            service_id: EMAILJS_SERVICE, template_id: params.template || EMAILJS_TEMPLATE,
+            user_id: EMAILJS_PUBLIC, accessToken: EMAILJS_PRIVATE,
+            template_params: params.champs
+        })
+    });
+    if (!r.ok) throw new Error('EmailJS ' + r.status + ' — ' + (await r.text()).slice(0, 160));
+}
+
+// Bienvenue newsletter : le destinataire doit etre reellement inscrit en base.
+// Sans ce controle, l'endpoint permettrait d'arroser n'importe quelle adresse.
+app.post('/envoyer-bienvenue', publicMailLimiter, async (req, res) => {
+    try {
+        if (!db || !EMAILJS_PRIVATE) return res.status(503).json({ error: 'Service indisponible.' });
+        const email = String(req.body?.email || '').trim().toLowerCase();
+        if (!estEmail(email)) return res.status(400).json({ error: 'Adresse invalide.' });
+
+        const abo = await db.collection('artifacts').doc(APP_ID).collection('public').doc('data')
+                            .collection('newsletter_subscribers').doc(email).get();
+        if (!abo.exists) return res.status(404).json({ error: 'Adresse non inscrite.' });
+
+        await envoyerViaEmailJS({
+            template: 'template_newsletter',
+            champs: { to_email: email, promo_code: 'WATCHNEWS10', discount: '10%', reply_to: 'contact@bormand.ch' }
+        });
+        res.json({ envoye: true });
+    } catch (e) {
+        console.error('Bienvenue:', e.message);
+        res.status(502).json({ error: 'Envoi impossible.' });
+    }
+});
+
+// Message de contact : le destinataire est FIGE a contact@bormand.ch.
+app.post('/notifier-contact', publicMailLimiter, async (req, res) => {
+    try {
+        if (!EMAILJS_PRIVATE) return res.status(503).json({ error: 'Service indisponible.' });
+        const { nom, email, telephone, sujet, message } = req.body || {};
+        if (!estEmail(email)) return res.status(400).json({ error: 'Adresse invalide.' });
+        if (typeof message !== 'string' || message.trim().length < 1 || message.length > 5000) {
+            return res.status(400).json({ error: 'Message invalide.' });
+        }
+        const propre = (v, n) => String(v || '').replace(/[\r\n]+/g, ' ').substring(0, n);
+
+        await envoyerViaEmailJS({
+            champs: {
+                to_email: 'contact@bormand.ch',
+                to_name: '[' + propre(sujet, 60) + ']',
+                order_ref: propre(nom, 120) + ' — ' + email + (telephone ? ' — ' + propre(telephone, 40) : ''),
+                order_amount: message.substring(0, 5000),
+                reply_to: email
+            }
+        });
+        res.json({ envoye: true });
+    } catch (e) {
+        console.error('Contact:', e.message);
+        res.status(502).json({ error: 'Envoi impossible.' });
+    }
+});
+
 // ── reCAPTCHA Enterprise ───────────────────────────────────────────────
 const RECAPTCHA_PROJECT_ID = 'watches-2e49f';
 const RECAPTCHA_SITE_KEY = '6Lc6mDAtAAAAAD2DJ-m2O_zH-MjTQcdzQsQoF0Ma';
